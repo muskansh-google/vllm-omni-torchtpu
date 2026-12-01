@@ -33,6 +33,9 @@ import torch
 from vllm_torchtpu.logger import init_logger
 
 from vllm_omni_torchtpu.patches.ring_attention import _patch_ring_attention
+from vllm_omni_torchtpu.patches.wan_vae_multichip import (
+    apply_wan_vae_multichip_patches,
+)
 
 logger = init_logger(__name__)
 
@@ -89,6 +92,7 @@ def apply_omni_model_specific_patches() -> None:
     _patch_wan_fresh_timestep()
     _patch_sdpa_fallback_dispatch()
     _patch_ltx2_vocoder_cpu_init()
+    apply_wan_vae_multichip_patches()
     _patch_ring_attention()
 
 
