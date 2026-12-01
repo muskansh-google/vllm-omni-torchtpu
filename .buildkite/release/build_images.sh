@@ -50,22 +50,20 @@ fi
 
 ROWS=""
 for target in prod dev; do
-    extra=()
     case "${target}" in
         prod) base="${PROD_BASE}" ;;
-        dev)
-            base="${DEV_BASE}"
-            # The dev base's editable core is stamped 0.0.0; reinstall the
-            # same release from its branch under its real version.
-            extra=(--core-commit "releases/v${TORCHTPU}" --core-version "${TORCHTPU}")
-            ;;
+        dev) base="${DEV_BASE}" ;;
     esac
     [[ -n "${base}" ]] || continue
     image="${RELEASE_GAR}/vllm-omni-torchtpu-${target}"
     echo "--- :docker: Building ${image}:${VERSION} on ${base}"
     "${REPO_ROOT}/docker/build_image.sh" --target "${target}" \
-        --base-image "${base}" --version "${VERSION}" -t "${image}:${VERSION}" \
-        "${extra[@]}"
+        --base-image "${base}" --version "${VERSION}" -t "${image}:${VERSION}"
+
+    echo "--- :test_tube: Smoke-testing ${image}:${VERSION}"
+    docker run --rm "${image}:${VERSION}" \
+        python -c 'import vllm_omni_torchtpu, vllm_omni'
+
     docker tag "${image}:${VERSION}" "${image}:${DATE}-${VERSION}"
 
     echo "--- :docker: Pushing ${image}:${VERSION} and :${DATE}-${VERSION}"

@@ -92,9 +92,8 @@ A daily schedule on `main` runs the `nightly_images_upload` step. That step
 uploads [`../pipeline_nightly_image.yml`](../pipeline_nightly_image.yml), which
 runs [`../scripts/publish_nightly_images.sh`](../scripts/publish_nightly_images.sh).
 The script builds the `dev` stage of `docker/Dockerfile` on
-`vllm/vllm-torchtpu:nightly`, pinned by digest. It reinstalls
-`vllm-torchtpu-core` at the `vllm-torchtpu` `main` commit and keeps the base
-image's vLLM. It then pushes these tags:
+`vllm/vllm-torchtpu:nightly`, pinned by digest. It keeps the base image's
+`vllm-torchtpu-core` and vLLM. It then pushes these tags:
 
 - GAR: `vllm-omni-torchtpu-dev:nightly-YYYYMMDD` and `:latest`;
 - Docker Hub: `vllm/vllm-omni-torchtpu:nightly-YYYYMMDD-<commit>-<vllm>` and

@@ -30,18 +30,20 @@ Options:
                            omni  the Dockerfile's pinned nightly unless given
       --version VERSION  vllm-omni-torchtpu version stamped on the prod
                          install (default: 0.0.0)
-      --core-commit REF  dev: vllm-torchtpu commit, tag or branch to reinstall
-                         vllm-torchtpu-core from (default: main's HEAD)
-      --core-version V   dev: version stamped on that core build (default:
-                         the Dockerfile's CORE_VERSION)
+      --core-commit REF  dev: optional vllm-torchtpu commit, tag or branch to
+                         reinstall vllm-torchtpu-core from (default: keep the
+                         base image's core)
+      --core-version V   dev: version stamped on that core build when
+                         --core-commit is set (default: the Dockerfile's
+                         CORE_VERSION)
   -h, --help             Show this help and exit
 
 Targets:
   prod   vllm-omni-torchtpu installed (not editable) on a vllm-torchtpu release
          image, without test tooling. What Docker Hub serves as vX.Y.Z.
-  dev    the omni stage on an unpinned vllm-torchtpu dev image, with core at
-         --core-commit and the base image's vLLM. What Docker Hub serves as
-         nightly.
+  dev    the omni stage on an unpinned vllm-torchtpu dev image, keeping the
+         base image's vllm-torchtpu-core (unless --core-commit is given) and
+         vLLM. What Docker Hub serves as nightly.
   omni   the CI image, exactly as .buildkite/scripts/setup_docker_env.sh
          builds it (core at CORE_COMMIT, vLLM at the pyproject.toml pin).
 USAGE
@@ -109,14 +111,9 @@ case "${TARGET}" in
     )
     ;;
   dev)
-    # The omni stage reinstalls vllm-torchtpu-core from git at CORE_COMMIT
-    # (the base dev image's own editable core is stamped 0.0.0, below this
-    # package's floor). Default: vllm-torchtpu main, which the nightly base
-    # was built from. Empty VLLM_COMMIT_HASH keeps the base image's vLLM.
-    if [[ -z "${CORE_COMMIT}" ]]; then
-      CORE_COMMIT="$(git ls-remote https://github.com/vllm-project/vllm-torchtpu.git refs/heads/main | cut -f1)"
-      [[ -n "${CORE_COMMIT}" ]] || { echo "Could not resolve vllm-torchtpu main." >&2; exit 1; }
-    fi
+    # Keep the base dev image's own editable vllm-torchtpu-core (empty
+    # CORE_COMMIT skips the git reinstall) and vLLM (empty VLLM_COMMIT_HASH),
+    # unless --core-commit is passed explicitly.
     DOCKER_ARGS+=(
       --build-arg "BASE_IMAGE=${BASE_IMAGE_REF:-vllm/vllm-torchtpu:nightly}"
       --build-arg "CORE_COMMIT=${CORE_COMMIT}"

@@ -28,9 +28,9 @@
 #   omni  CI image (.buildkite/scripts/setup_docker_env.sh): core reinstalled
 #         at CORE_COMMIT, test tools, this repository installed editable.
 #   dev   the omni stage on an unpinned dev base (vllm/vllm-torchtpu:nightly),
-#         with CORE_COMMIT set to that build's vllm-torchtpu commit and
-#         VLLM_COMMIT_HASH empty, so it keeps the base image's vLLM. Published
-#         to Docker Hub as vllm/vllm-omni-torchtpu:nightly.
+#         with CORE_COMMIT and VLLM_COMMIT_HASH empty, so it keeps the base
+#         image's vllm-torchtpu-core and vLLM. Published to Docker Hub as
+#         vllm/vllm-omni-torchtpu:nightly.
 #   prod  vllm-omni-torchtpu installed as a regular package on a vllm-torchtpu
 #         release image (PROD_BASE_IMAGE, vllm/vllm-torchtpu:vX.Y.Z), without
 #         test tooling. Published to Docker Hub as vllm/vllm-omni-torchtpu:vX.Y.Z.
@@ -44,22 +44,26 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2
 
 WORKDIR /workspace/vllm-omni-torchtpu
 
-# Reinstall vllm-torchtpu-core at the exact upstream commit this extract was cut
-# from (`--no-deps` preserves all pre-installed base runtime pins). The upstream
-# `dev` image installs core editable from `/workspace/vllm-torchtpu` and puts
+# When CORE_COMMIT is set (default for the CI `omni` stage), reinstall
+# vllm-torchtpu-core at that upstream commit (`--no-deps` preserves all
+# pre-installed base runtime pins). The upstream `dev` image installs core
+# editable from `/workspace/vllm-torchtpu` and puts
 # `/workspace/vllm-torchtpu/src` on PYTHONPATH, so remove that tree first to
 # prevent an older checkout from shadowing the reinstalled package.
 # uv builds the commit without release tags, so setuptools-scm would stamp a
 # version below the `>=0.33.0` floor and the next step would swap in the PyPI
 # 0.33.0 wheel; the PRETEND version keeps this git build installed.
-# The dev stage passes the commit (and version) of the vllm-torchtpu build its
-# base image came from; see docker/build_image.sh.
+# When CORE_COMMIT is empty (default for `dev`), keep the base image's own
+# editable vllm-torchtpu-core; the `--overrides` pin below keeps the omni
+# install from moving it even if it is stamped 0.0.0.
 ARG CORE_COMMIT=a0275aad4f81a8befa40f8dc7a3fbeebaaff4355
 ARG CORE_VERSION=0.34.0.dev0
-RUN rm -rf /workspace/vllm-torchtpu && \
-    SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_TORCHTPU_CORE=${CORE_VERSION} \
-    uv pip install --system --no-cache --no-deps --reinstall-package vllm-torchtpu-core \
-      "vllm-torchtpu-core @ git+https://github.com/vllm-project/vllm-torchtpu.git@${CORE_COMMIT}"
+RUN if [ -n "${CORE_COMMIT}" ]; then \
+      rm -rf /workspace/vllm-torchtpu && \
+      SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_TORCHTPU_CORE=${CORE_VERSION} \
+      uv pip install --system --no-cache --no-deps --reinstall-package vllm-torchtpu-core \
+        "vllm-torchtpu-core @ git+https://github.com/vllm-project/vllm-torchtpu.git@${CORE_COMMIT}"; \
+    fi
 
 # Pre-install omni and test dependencies before copying the full tree so edits
 # under src/ or tests/ reuse this layer. The base image already ships vLLM, and
@@ -75,12 +79,16 @@ RUN if [ -n "$VLLM_COMMIT_HASH" ]; then \
     fi
 
 RUN --mount=type=cache,target=/root/.cache/uv \
-    set --; \
-    if [ -n "$VLLM_COMMIT_HASH" ]; then set -- --group vllm; fi; \
+    set -eu && \
+    core="$(python3 -c 'import importlib.metadata as m; print(m.version("vllm-torchtpu-core"))')" && \
+    echo "vllm-torchtpu-core==${core}" > /tmp/core-override.txt && \
+    set -- --overrides /tmp/core-override.txt && \
+    if [ -n "${VLLM_COMMIT_HASH:-}" ]; then set -- "$@" --group vllm; fi && \
     uv pip install --system \
       -r pyproject.toml \
       --group test \
-      "$@"
+      "$@" && \
+    rm /tmp/core-override.txt
 
 COPY . .
 RUN if [ -n "$VLLM_COMMIT_HASH" ]; then \
@@ -102,7 +110,10 @@ CMD ["/bin/bash"]
 # Developer image: the omni stage, built by docker/build_image.sh --target dev
 # on an unpinned vllm-torchtpu dev image (nightly), and published to Docker Hub
 # as vllm/vllm-omni-torchtpu:nightly by .buildkite/scripts/publish_nightly_images.sh.
+# Keeps the base image's editable core tree at /workspace/vllm-torchtpu on
+# PYTHONPATH alongside this repository.
 FROM omni AS dev
+ENV PYTHONPATH="/workspace/vllm-omni-torchtpu/src:/workspace/vllm-omni-torchtpu:/workspace/vllm-torchtpu/src:/workspace/vllm-torchtpu"
 
 
 # Production image: vllm-omni-torchtpu installed as a regular (non-editable)
@@ -124,22 +135,32 @@ ENV UV_TORCH_BACKEND=cpu
 
 # The base image's vllm-torchtpu-core (the release this image pairs with) and
 # vLLM stay as they are: the override pins core to whatever version the base
-# reports (its source build may stamp 0.0.0, below the >=0.33.0 floor), so the
-# dependency install adds only vllm-omni, torchaudio (CPU) and their
-# dependencies. The package is built from a bind of the build context (writable
-# for this step only), so no source tree is left in the image; the version
-# check fails the build if the version stamp didn't apply.
+# reports (its source build may stamp 0.0.0, below the >=0.33.0 floor), while
+# constraints derived from the installed vLLM's metadata guard shared runtime
+# packages during resolution. A before/after freeze diff fails the build if any
+# shared package moved, and `uv pip check --system` verifies the final package
+# set (allowing only the single known base-image 0.0.0 core stamp line). The
+# package is built from a bind of the build context (writable for this step
+# only), so no source tree is left in the image; the version check fails the
+# build if the version stamp didn't apply.
 ARG OMNI_VERSION=0.0.0
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,target=/tmp/vllm-omni-torchtpu,rw \
     cd /tmp/vllm-omni-torchtpu && \
     core="$(python3 -c 'import importlib.metadata as m; print(m.version("vllm-torchtpu-core"))')" && \
     echo "vllm-torchtpu-core==${core}" > /tmp/core-override.txt && \
-    uv pip install --system -r pyproject.toml --overrides /tmp/core-override.txt && \
-    rm /tmp/core-override.txt && \
+    python3 docker/check_prod_deps.py vllm-constraints /tmp/vllm-constraints.txt && \
+    uv pip freeze --system > /tmp/freeze-before.txt && \
+    uv pip install --system -r pyproject.toml \
+      --overrides /tmp/core-override.txt \
+      --constraints /tmp/vllm-constraints.txt && \
+    uv pip freeze --system > /tmp/freeze-after.txt && \
+    python3 docker/check_prod_deps.py check-freeze /tmp/freeze-before.txt /tmp/freeze-after.txt && \
+    rm /tmp/core-override.txt /tmp/vllm-constraints.txt /tmp/freeze-before.txt /tmp/freeze-after.txt && \
     SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_OMNI_TORCHTPU="${OMNI_VERSION}" \
     uv pip install --system --no-deps --reinstall-package vllm-omni-torchtpu . && \
-    python3 -c "import importlib.metadata as m, sys; v = m.version('vllm-omni-torchtpu'); sys.exit(None if v == sys.argv[1] else f'vllm-omni-torchtpu {v} != {sys.argv[1]}')" "${OMNI_VERSION}"
+    python3 -c "import importlib.metadata as m, sys; v = m.version('vllm-omni-torchtpu'); sys.exit(None if v == sys.argv[1] else f'vllm-omni-torchtpu {v} != {sys.argv[1]}')" "${OMNI_VERSION}" && \
+    python3 docker/check_prod_deps.py check-pip
 
 WORKDIR /workspace
 # Select this package's omni and vLLM platform entry points over core's legacy

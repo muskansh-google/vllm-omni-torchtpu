@@ -64,13 +64,9 @@ echo "--- Cleaning up old Docker images and cache"
 bash "${SCRIPT_DIR}/cleanup_docker.sh"
 
 BASE_IMAGE="$(pin_by_digest "${NIGHTLY_BASE_IMAGE:-docker.io/vllm/vllm-torchtpu:nightly}")"
-# vllm-torchtpu-core is reinstalled from git at the vllm-torchtpu main commit
-# the nightly base was cut from (approximately: main's HEAD now).
-CORE_COMMIT="${CORE_COMMIT:-$(git ls-remote https://github.com/vllm-project/vllm-torchtpu.git refs/heads/main | cut -f1)}"
-[[ -n "${CORE_COMMIT}" ]] || die "could not resolve vllm-torchtpu main."
-echo "--- :docker: Building ${DATE_IMAGE} on ${BASE_IMAGE} (core ${CORE_COMMIT})"
+echo "--- :docker: Building ${DATE_IMAGE} on ${BASE_IMAGE}"
 "${REPO_ROOT}/docker/build_image.sh" --target dev --base-image "${BASE_IMAGE}" \
-    --core-commit "${CORE_COMMIT}" -t "${DATE_IMAGE}"
+    -t "${DATE_IMAGE}"
 docker tag "${DATE_IMAGE}" "${LATEST_IMAGE}"
 
 echo "--- :docker: Pushing ${DATE_IMAGE} and ${LATEST_IMAGE} to Artifact Registry"
