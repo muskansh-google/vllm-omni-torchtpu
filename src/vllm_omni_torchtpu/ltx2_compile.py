@@ -52,7 +52,11 @@ def _functional_all_to_all_4d(
     use_sync: bool = False,
 ) -> torch.Tensor:
     """Functional ``all_to_all_4D`` lowering cleanly to ``_c10d_functional``."""
-    del use_sync
+    if use_sync:
+        raise NotImplementedError(
+            "use_sync=True is not supported under torch.compile for Ulysses "
+            "all_to_all_4D."
+        )
     seq_world_size = dist.get_world_size(group)
     if seq_world_size <= 1:
         return input_t
@@ -124,6 +128,18 @@ def _patch_ltx2_traceable_collectives() -> None:
     orig_pre = v2a_cls.pre_attention
     orig_post = v2a_cls.post_attention
 
+    # Adapted from vllm-omni 0.32.0rc1
+    # ``vllm_omni/diffusion/models/ltx2/ltx2_sequence_parallel.py``
+    # (``LTX2VideoToAudioParallelAttention.pre_attention`` L58-L101 and
+    # ``post_attention`` L103-L125).
+    # Changes vs upstream (compiled path only; eager calls delegate unchanged):
+    #   1. Slices local query heads with ``torch.index_select`` using
+    #      pre-materialized ``_tpu_head_idx`` instead of dynamic rank slicing.
+    #   2. Lowers K/V all-to-all and output head all-gather through
+    #      ``_functional_all_to_all_4d`` and ``funcol.all_gather_tensor``
+    #      instead of ``SeqAllToAll4D.apply`` / ``dist.all_gather_into_tensor``.
+    #   3. Raises ``NotImplementedError`` on ``use_sync=True`` because host
+    #      ``current_omni_platform.synchronize()`` cannot be traced in-graph.
     def _traceable_v2a_pre(
         self: Any,
         query: torch.Tensor,
@@ -133,8 +149,29 @@ def _patch_ltx2_traceable_collectives() -> None:
     ) -> Any:
         if not torch.compiler.is_compiling():
             return orig_pre(self, query, key, value, attn_metadata)
+        if query.ndim != 4 or key.ndim != 4 or value.ndim != 4:
+            raise ValueError(
+                "LTX video-to-audio SP expects Q/K/V in (B, S, H, D) layout, "
+                f"got {query.shape=}, {key.shape=}, {value.shape=}."
+            )
+        if key.shape != value.shape:
+            raise ValueError(
+                "LTX video-to-audio SP requires matching K/V shapes, "
+                f"got key={tuple(key.shape)} and value={tuple(value.shape)}."
+            )
         world_size = self._sp_group.ulysses_world_size
         query_heads = int(query.shape[2])
+        if query_heads % world_size != 0:
+            raise ValueError(
+                "LTX video-to-audio SP requires query heads divisible by "
+                f"ulysses_degree, got heads={query_heads}, ulysses_degree={world_size}."
+            )
+        if int(key.shape[2]) % world_size != 0:
+            raise ValueError(
+                "LTX video-to-audio SP requires K/V heads divisible by "
+                f"ulysses_degree, got heads={key.shape[2]}, "
+                f"ulysses_degree={world_size}."
+            )
         heads_per_rank = query_heads // world_size
         head_idx = getattr(self, "_tpu_head_idx", None)
         if head_idx is None:
@@ -148,8 +185,12 @@ def _patch_ltx2_traceable_collectives() -> None:
                 f"got {head_idx.shape[0]}"
             )
         q_local = torch.index_select(query, 2, head_idx)
-        k_full = _functional_all_to_all_4d(key, 2, 1, group=self._ulysses_pg)
-        v_full = _functional_all_to_all_4d(value, 2, 1, group=self._ulysses_pg)
+        k_full = _functional_all_to_all_4d(
+            key, 2, 1, group=self._ulysses_pg, use_sync=self._use_sync
+        )
+        v_full = _functional_all_to_all_4d(
+            value, 2, 1, group=self._ulysses_pg, use_sync=self._use_sync
+        )
         ctx = ltx2_sp_mod._VideoToAudioContext(
             name=self.name,
             ulysses_pg=self._ulysses_pg,
@@ -164,6 +205,13 @@ def _patch_ltx2_traceable_collectives() -> None:
     ) -> torch.Tensor:
         if not torch.compiler.is_compiling():
             return orig_post(self, attn_output, ctx)
+        if not isinstance(ctx, ltx2_sp_mod._VideoToAudioContext):
+            raise TypeError(f"Unexpected LTX video-to-audio context: {type(ctx)!r}.")
+        if ctx.use_sync:
+            raise NotImplementedError(
+                "use_sync=True is not supported under torch.compile for LTX-2 "
+                "video-to-audio post_attention."
+            )
         local_heads_first = attn_output.permute(2, 0, 1, 3).contiguous()
         gathered = funcol.all_gather_tensor(local_heads_first, 0, ctx.ulysses_pg)
         return gathered.permute(1, 2, 0, 3).contiguous()

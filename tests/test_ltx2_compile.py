@@ -29,6 +29,7 @@ from vllm_omni.diffusion.models.ltx2 import (
 
 from vllm_omni_torchtpu import ltx2_compile
 
+_UPSTREAM_ALL_TO_ALL_4D = comm.all_to_all_4D
 _UPSTREAM_BUILD_PERTURBATION = ltx2_guidance.build_perturbation_kwargs
 _UPSTREAM_PREDICT_PARALLEL = ltx2_guidance.LTXGuidanceExecutor.predict_parallel_guidance
 _UPSTREAM_SEQ_A2A = comm.SeqAllToAll4D
@@ -116,7 +117,7 @@ def test_functional_all_to_all_4d_matches_upstream(monkeypatch):
 
         monkeypatch.setattr(torch.distributed, "all_to_all_single", collect)
         for r in range(world_size):
-            comm.all_to_all_4D(rank_inputs[r], scatter_idx, gather_idx, group="pg")
+            _UPSTREAM_ALL_TO_ALL_4D(rank_inputs[r], scatter_idx, gather_idx, group="pg")
         transposed = torch.stack(sends, dim=0).transpose(0, 1).contiguous()
         outputs = []
         for r in range(world_size):
@@ -127,7 +128,9 @@ def test_functional_all_to_all_4d_matches_upstream(monkeypatch):
                 lambda recv_buf, send_buf, group=None, rr=r_recv: recv_buf.copy_(rr),
             )
             outputs.append(
-                comm.all_to_all_4D(rank_inputs[r], scatter_idx, gather_idx, group="pg")
+                _UPSTREAM_ALL_TO_ALL_4D(
+                    rank_inputs[r], scatter_idx, gather_idx, group="pg"
+                )
             )
         return outputs
 
@@ -146,6 +149,11 @@ def test_functional_all_to_all_4d_matches_upstream(monkeypatch):
 
     with pytest.raises(RuntimeError, match="Invalid"):
         ltx2_compile._functional_all_to_all_4d(in_21[0], 0, 3, group="pg")
+
+    with pytest.raises(NotImplementedError, match="use_sync=True"):
+        ltx2_compile._functional_all_to_all_4d(
+            in_21[0], 2, 1, group="pg", use_sync=True
+        )
 
 
 def test_traceable_collectives_compile_fullgraph(monkeypatch):
@@ -259,16 +267,55 @@ def test_traceable_collectives_compile_fullgraph(monkeypatch):
         assert out_21.shape == (1, 6, 2, 2)
         assert out_12.shape == (1, 3, 4, 2)
 
+        # use_sync=True fails loudly under compile in both SeqAllToAll4D and V2A.
+        compiled_a2a_sync = torch.compile(
+            lambda xt: comm.SeqAllToAll4D.apply(pg, xt, 2, 1, True),
+            backend="eager",
+            fullgraph=True,
+            dynamic=False,
+        )
+        with pytest.raises(
+            (NotImplementedError, torch._dynamo.exc.Unsupported),
+            match="use_sync=True",
+        ):
+            compiled_a2a_sync(torch.randn(1, 3, 4, 2))
+
+        v2a_sync_ctx = ltx2_sp_mod._VideoToAudioContext(
+            name=v2a.name, ulysses_pg=pg, use_sync=True
+        )
+        compiled_v2a_sync = torch.compile(
+            lambda out: v2a.post_attention(out, v2a_sync_ctx),
+            backend="eager",
+            fullgraph=True,
+            dynamic=False,
+        )
+        with pytest.raises(
+            (NotImplementedError, torch._dynamo.exc.Unsupported),
+            match="use_sync=True",
+        ):
+            compiled_v2a_sync(torch.randn(1, 3, 2, 2))
+
 
 @pytest.mark.parametrize(
-    ("local_names", "expect_injected"),
+    ("local_names", "want_stg", "want_mod", "expect_sync"),
     [
-        (("uncond", "cond"), True),
-        (("ptb", "mod"), False),
+        # cfg_parallel_size=2 rank 0: real STG mask + injected all-ones mod mask.
+        (("cond", "ptb"), [1.0, 0.0], [1.0, 1.0], True),
+        # cfg_parallel_size=2 rank 1: injected all-ones STG mask + real mod mask.
+        (("uncond", "mod"), [1.0, 1.0], [1.0, 0.0], True),
+        # cfg_parallel_size=4 rank 0: both STG and mod masks injected as ones.
+        (("cond",), [1.0], [1.0], True),
+        # cfg_parallel_size=1: full plan locally, no injected masks or flush.
+        (
+            ("cond", "uncond", "ptb", "mod"),
+            [1.0, 1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0, 0.0],
+            False,
+        ),
     ],
 )
 def test_symmetric_perturbation_masks_across_cfg_ranks(
-    monkeypatch, sync_log, local_names, expect_injected
+    monkeypatch, sync_log, local_names, want_stg, want_mod, expect_sync
 ):
     monkeypatch.setattr(
         ltx2_guidance, "build_perturbation_kwargs", _UPSTREAM_BUILD_PERTURBATION
@@ -282,11 +329,11 @@ def test_symmetric_perturbation_masks_across_cfg_ranks(
                 ltx2_guidance.build_perturbation_kwargs(
                     SimpleNamespace(
                         names=local_names,
-                        passes=(1, 2),
+                        passes=tuple(range(len(local_names))),
                         spec=args[1].spec,
                     ),
                     1,
-                    torch.zeros(2, 4, 8),
+                    torch.zeros(len(local_names), 4, 8),
                 )
             )
             or (torch.zeros(1), torch.zeros(1))
@@ -295,7 +342,7 @@ def test_symmetric_perturbation_masks_across_cfg_ranks(
 
     ltx2_compile._patch_ltx2_symmetric_perturbation_masks()
     plan = SimpleNamespace(
-        names=("uncond", "cond", "ptb", "mod"),
+        names=("cond", "uncond", "ptb", "mod"),
         spec=SimpleNamespace(
             video=SimpleNamespace(do_stg=True, stg_blocks=[28]),
             audio=SimpleNamespace(do_stg=True, stg_blocks=[28]),
@@ -314,25 +361,13 @@ def test_symmetric_perturbation_masks_across_cfg_ranks(
         "a2v_cross_attention_mask",
         "v2a_cross_attention_mask",
     ):
-        assert kw[key].shape == (2, 1, 1)
-    if expect_injected:
-        for key in (
-            "video_self_attention_mask",
-            "audio_self_attention_mask",
-            "a2v_cross_attention_mask",
-            "v2a_cross_attention_mask",
-        ):
-            assert torch.all(kw[key] == 1.0)
+        assert kw[key].shape == (len(local_names), 1, 1)
+    for key in ("video_self_attention_mask", "audio_self_attention_mask"):
+        torch.testing.assert_close(kw[key].reshape(-1), torch.tensor(want_stg))
+    for key in ("a2v_cross_attention_mask", "v2a_cross_attention_mask"):
+        torch.testing.assert_close(kw[key].reshape(-1), torch.tensor(want_mod))
+    if expect_sync:
         assert len(sync_log) == 1
         assert sync_log[0][1] is False
     else:
-        # Upstream builds real 0/1 masks for ptb (index 0) and mod (index 1).
-        torch.testing.assert_close(
-            kw["video_self_attention_mask"].reshape(-1),
-            torch.tensor([0.0, 1.0]),
-        )
-        torch.testing.assert_close(
-            kw["v2a_cross_attention_mask"].reshape(-1),
-            torch.tensor([1.0, 0.0]),
-        )
         assert sync_log == []
