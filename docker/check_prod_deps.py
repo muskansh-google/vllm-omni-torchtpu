@@ -16,10 +16,9 @@
 
 Invoked during the prod Docker build from the bind-mounted build context (not
 copied into the final image) to:
-  1. Generate pip/uv constraints from the base image's installed vLLM metadata.
-  2. Diff pre-installed packages before and after the omni install and fail if
-     any shared base runtime package changed version.
-  3. Run `uv pip check --system` and fail on any incompatibility other than the
+  1. Write pip/uv constraints pinning installed protected base packages to
+     their current versions so uv refuses to move them at resolve time.
+  2. Run `uv pip check --system` and fail on any incompatibility other than the
      single known base-image `vllm-torchtpu-core` 0.0.0 stamp line.
 """
 
@@ -30,10 +29,9 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
-from packaging.markers import Marker, Variable
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
@@ -61,123 +59,35 @@ _UV_CHECK_HEADER_RE = re.compile(
 )
 
 
-def _marker_uses_extra(marker: Marker) -> bool:
-    """Return True if a PEP 508 marker references the ``extra`` variable."""
-    stack: list[object] = list(marker._markers)
-    while stack:
-        item = stack.pop()
-        if isinstance(item, list):
-            stack.extend(item)
-        elif isinstance(item, tuple) and len(item) == 3:
-            lhs, _op, rhs = item
-            if (isinstance(lhs, Variable) and lhs.value == "extra") or (
-                isinstance(rhs, Variable) and rhs.value == "extra"
-            ):
-                return True
-    return False
-
-
-def build_vllm_constraints(
-    requires: Iterable[str] | None = None,
-    environment: dict[str, str] | None = None,
+def build_protected_constraints(
+    packages: Iterable[str] = PROTECTED_PACKAGES,
+    get_version: Callable[[str], str] = importlib.metadata.version,
 ) -> list[str]:
-    """Build constraint lines from installed vLLM ``Requires-Dist`` metadata.
-
-    Evaluates environment markers, skips ``extra``-conditioned requirements and
-    direct-URL requirements, strips extras, and emits ``name+specifier``.
-    """
-    if requires is None:
-        requires = importlib.metadata.requires("vllm") or []
-
+    """Build exact-version constraint lines for installed protected packages."""
     constraints: list[str] = []
-    for raw in requires:
-        req = Requirement(raw)
-        if req.url:
+    for name in sorted({canonicalize_name(pkg) for pkg in packages}):
+        # Exclude vllm-torchtpu-core: the Dockerfile's --overrides already pins
+        # it to the installed version, and a constraint alone cannot satisfy
+        # omni's >=0.33.0 floor when a source-built base stamps 0.0.0.
+        if name == "vllm-torchtpu-core":
             continue
-        if req.marker is not None:
-            if _marker_uses_extra(req.marker):
-                continue
-            if not req.marker.evaluate(environment):
-                continue
-        constraints.append(f"{req.name}{req.specifier}")
+        try:
+            version = get_version(name)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+        constraints.append(f"{name}=={version}")
     return constraints
 
 
-def write_vllm_constraints(out_path: str | None = None) -> None:
-    """Write vLLM constraints to ``out_path`` (or stdout if omitted)."""
-    lines = build_vllm_constraints()
+def write_protected_constraints(out_path: str | None = None) -> None:
+    """Write protected-package constraints to ``out_path`` (or stdout if omitted)."""
+    lines = build_protected_constraints()
     payload = "\n".join(lines) + ("\n" if lines else "")
     if out_path is None:
         sys.stdout.write(payload)
     else:
         Path(out_path).write_text(payload, encoding="utf-8")
-        print(f"Wrote {len(lines)} vLLM constraints to {out_path}")
-
-
-def parse_freeze(text: str) -> dict[str, str]:
-    """Parse ``uv pip freeze`` / ``pip freeze`` output into canonical name -> spec."""
-    packages: dict[str, str] = {}
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if "==" in line:
-            name, version = line.split("==", 1)
-            packages[canonicalize_name(name.strip())] = version.strip()
-        elif " @ " in line:
-            name, url = line.split(" @ ", 1)
-            packages[canonicalize_name(name.strip())] = f"@ {url.strip()}"
-        else:
-            packages[line] = ""
-    return packages
-
-
-def diff_freeze(
-    before_text: str,
-    after_text: str,
-) -> list[tuple[str, str, str]]:
-    """Return sorted ``(name, old, new)`` tuples for changed pre-installed packages."""
-    before = parse_freeze(before_text)
-    after = parse_freeze(after_text)
-    changed: list[tuple[str, str, str]] = []
-    for name in sorted(before):
-        old = before[name]
-        new = after.get(name)
-        if new != old:
-            changed.append((name, old, new if new is not None else "<removed>"))
-    return changed
-
-
-def check_freeze_diff(
-    before_text: str,
-    after_text: str,
-    protected: Iterable[str] = PROTECTED_PACKAGES,
-) -> list[tuple[str, str, str]]:
-    """Print every changed pre-installed package and fail if a protected one moved."""
-    changed = diff_freeze(before_text, after_text)
-    if changed:
-        print("Changed pre-installed packages:")
-        for name, old, new in changed:
-            print(f"  {name}: {old} -> {new}")
-    else:
-        print("Changed pre-installed packages: none")
-
-    protected_set = {canonicalize_name(p) for p in protected}
-    moved = [name for name, _, _ in changed if name in protected_set]
-    if moved:
-        sys.stdout.flush()
-        sys.exit(
-            "ERROR: shared base packages changed version during omni install: "
-            + ", ".join(moved)
-        )
-    return changed
-
-
-def check_freeze_files(before_path: str, after_path: str) -> None:
-    """Compare two freeze files and fail if a protected package moved."""
-    before_text = Path(before_path).read_text(encoding="utf-8")
-    after_text = Path(after_path).read_text(encoding="utf-8")
-    check_freeze_diff(before_text, after_text)
+        print(f"Wrote {len(lines)} protected-package constraints to {out_path}")
 
 
 def _omni_core_requirement() -> str | None:
@@ -258,8 +168,7 @@ def run_uv_pip_check() -> None:
 
 
 COMMANDS = {
-    "vllm-constraints": write_vllm_constraints,
-    "check-freeze": check_freeze_files,
+    "protected-constraints": write_protected_constraints,
     "check-pip": run_uv_pip_check,
 }
 

@@ -136,27 +136,23 @@ ENV UV_TORCH_BACKEND=cpu
 # The base image's vllm-torchtpu-core (the release this image pairs with) and
 # vLLM stay as they are: the override pins core to whatever version the base
 # reports (its source build may stamp 0.0.0, below the >=0.33.0 floor), while
-# constraints derived from the installed vLLM's metadata guard shared runtime
-# packages during resolution. A before/after freeze diff fails the build if any
-# shared package moved, and `uv pip check --system` verifies the final package
-# set (allowing only the single known base-image 0.0.0 core stamp line). The
-# package is built from a bind of the build context (writable for this step
-# only), so no source tree is left in the image; the version check fails the
-# build if the version stamp didn't apply.
+# the other protected base packages are pinned to their installed versions as
+# constraints so uv refuses to move them at resolve time. `uv pip check
+# --system` verifies the final package set (allowing only the single known
+# base-image 0.0.0 core stamp line). The package is built from a bind of the
+# build context (writable for this step only), so no source tree is left in the
+# image; the version check fails the build if the version stamp didn't apply.
 ARG OMNI_VERSION=0.0.0
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,target=/tmp/vllm-omni-torchtpu,rw \
     cd /tmp/vllm-omni-torchtpu && \
     core="$(python3 -c 'import importlib.metadata as m; print(m.version("vllm-torchtpu-core"))')" && \
     echo "vllm-torchtpu-core==${core}" > /tmp/core-override.txt && \
-    python3 docker/check_prod_deps.py vllm-constraints /tmp/vllm-constraints.txt && \
-    uv pip freeze --system > /tmp/freeze-before.txt && \
+    python3 docker/check_prod_deps.py protected-constraints /tmp/protected-constraints.txt && \
     uv pip install --system -r pyproject.toml \
       --overrides /tmp/core-override.txt \
-      --constraints /tmp/vllm-constraints.txt && \
-    uv pip freeze --system > /tmp/freeze-after.txt && \
-    python3 docker/check_prod_deps.py check-freeze /tmp/freeze-before.txt /tmp/freeze-after.txt && \
-    rm /tmp/core-override.txt /tmp/vllm-constraints.txt /tmp/freeze-before.txt /tmp/freeze-after.txt && \
+      --constraints /tmp/protected-constraints.txt && \
+    rm /tmp/core-override.txt /tmp/protected-constraints.txt && \
     SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_OMNI_TORCHTPU="${OMNI_VERSION}" \
     uv pip install --system --no-deps --reinstall-package vllm-omni-torchtpu . && \
     python3 -c "import importlib.metadata as m, sys; v = m.version('vllm-omni-torchtpu'); sys.exit(None if v == sys.argv[1] else f'vllm-omni-torchtpu {v} != {sys.argv[1]}')" "${OMNI_VERSION}" && \

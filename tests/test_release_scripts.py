@@ -22,6 +22,7 @@ they also run with ``--noconftest`` on a host without vLLM.
 from __future__ import annotations
 
 import base64
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -402,100 +403,118 @@ def test_wheel_utils_cli_rejects_unknown_command(
 # --- docker/check_prod_deps.py ------------------------------------------------
 
 
-def test_build_vllm_constraints_filters_markers_extras_and_urls() -> None:
-    env = {
-        "platform_machine": "x86_64",
-        "python_version": "3.12",
-        "sys_platform": "linux",
+def test_build_protected_constraints_pins_installed_skips_absent_and_core() -> None:
+    installed = {
+        "torch": "2.9.0+cpu",
+        "vllm": "0.33.0+empty",
+        "transformers": "5.20.2",
+        "huggingface-hub": "2.4.0",
+        "vllm-torchtpu-core": "0.0.0",
     }
-    requires = [
-        "transformers<5.21.0,>=5.16.1",
-        "fastapi[standard]<0.137.0,>=0.133.0",
-        "mistral_common[image,audio]>=1.11.6",
-        "numpy",
-        'protobuf>=5.29.6; platform_machine != "s390x"',
-        'protobuf==7.36.1; platform_machine == "s390x"',
-        'six>=1.16.0; python_version > "3.11"',
-        'tomli>=2.0; python_version < "3.11"',
-        'zentorch==2.14.0.1; extra == "zen"',
-        'soundfile; sys_platform == "linux" and extra == "audio"',
-        'weird>=1.0; extra != "dev"',
-        "vllm-local @ https://example.com/vllm_local-1.0.whl",
-        "git-dep @ git+https://github.com/example/repo.git@main",
-    ]
-    constraints = check_prod_deps.build_vllm_constraints(requires, environment=env)
+    queried: list[str] = []
+
+    def fake_version(name: str) -> str:
+        queried.append(name)
+        if name not in installed:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return installed[name]
+
+    constraints = check_prod_deps.build_protected_constraints(get_version=fake_version)
     assert constraints == [
-        "transformers<5.21.0,>=5.16.1",
-        "fastapi<0.137.0,>=0.133.0",
-        "mistral_common>=1.11.6",
-        "numpy",
-        "protobuf>=5.29.6",
-        "six>=1.16.0",
+        "huggingface-hub==2.4.0",
+        "torch==2.9.0+cpu",
+        "transformers==5.20.2",
+        "vllm==0.33.0+empty",
+    ]
+    assert "vllm-torchtpu-core" not in queried
+
+
+def test_build_protected_constraints_canonicalizes_and_sorts() -> None:
+    installed = {
+        "huggingface-hub": "2.4.0",
+        "torch": "2.9.0+cpu",
+        "transformers": "5.20.2",
+        "vllm-torchtpu-core": "0.33.0",
+    }
+
+    def fake_version(name: str) -> str:
+        if name not in installed:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return installed[name]
+
+    constraints = check_prod_deps.build_protected_constraints(
+        packages=["Transformers", "huggingface_hub", "vllm_torchtpu_core", "Torch"],
+        get_version=fake_version,
+    )
+    assert constraints == [
+        "huggingface-hub==2.4.0",
+        "torch==2.9.0+cpu",
+        "transformers==5.20.2",
     ]
 
 
-def test_build_vllm_constraints_empty() -> None:
-    assert check_prod_deps.build_vllm_constraints([]) == []
+def test_build_protected_constraints_empty() -> None:
+    def missing(name: str) -> str:
+        raise importlib.metadata.PackageNotFoundError(name)
+
+    assert check_prod_deps.build_protected_constraints(packages=[]) == []
+    assert check_prod_deps.build_protected_constraints(get_version=missing) == []
+    assert (
+        check_prod_deps.build_protected_constraints(
+            packages=["vllm-torchtpu-core"],
+            get_version=lambda _name: "0.0.0",
+        )
+        == []
+    )
 
 
-def test_check_freeze_diff_allows_new_and_non_protected_changes(
+def test_write_protected_constraints_to_file(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    before = (
-        "# comment\n"
-        "torch==2.13.0+cpu\n"
-        "transformers==5.20.2\n"
-        "packaging==26.2\n"
-        "vllm @ git+https://github.com/vllm-project/vllm.git@abc123\n"
+    monkeypatch.setattr(
+        check_prod_deps,
+        "build_protected_constraints",
+        lambda: ["torch==2.9.0+cpu", "transformers==5.20.2"],
     )
-    after = (
-        "torch==2.13.0+cpu\n"
-        "transformers==5.20.2\n"
-        "packaging==26.3\n"
-        "diffusers==0.40.0\n"
-        "accelerate==1.12.0\n"
-        "vllm @ git+https://github.com/vllm-project/vllm.git@abc123\n"
+    out = tmp_path / "protected-constraints.txt"
+    check_prod_deps.write_protected_constraints(str(out))
+    assert out.read_text(encoding="utf-8") == "torch==2.9.0+cpu\ntransformers==5.20.2\n"
+    assert (
+        capsys.readouterr().out.strip()
+        == f"Wrote 2 protected-package constraints to {out}"
     )
-    changed = check_prod_deps.check_freeze_diff(before, after)
-    assert changed == [("packaging", "26.2", "26.3")]
-    out = capsys.readouterr().out
-    assert "packaging: 26.2 -> 26.3" in out
 
 
-def test_check_freeze_diff_unchanged(capsys: pytest.CaptureFixture[str]) -> None:
-    freeze = "torch==2.13.0+cpu\ntransformers==5.20.2\n"
-    assert check_prod_deps.check_freeze_diff(freeze, freeze) == []
-    assert "none" in capsys.readouterr().out
-
-
-@pytest.mark.parametrize(
-    ("before_line", "after_line", "expected_name"),
-    [
-        ("torch==2.13.0+cpu", "torch==2.14.0+cpu", "torch"),
-        (
-            "vllm @ git+https://github.com/vllm-project/vllm.git@aaa",
-            "vllm==0.33.0",
-            "vllm",
-        ),
-        ("transformers==5.20.2", "transformers==5.19.0", "transformers"),
-        ("diffusers==0.42.0", "diffusers==0.40.0", "diffusers"),
-        ("accelerate==1.13.0", "accelerate==1.12.0", "accelerate"),
-        ("tokenizers==0.23.3", "tokenizers==0.22.0", "tokenizers"),
-        ("huggingface_hub==2.4.0", "huggingface-hub==1.33.0", "huggingface-hub"),
-        ("safetensors==0.8.0", "", "safetensors"),
-    ],
-)
-def test_check_freeze_diff_fails_on_protected_packages(
-    before_line: str,
-    after_line: str,
-    expected_name: str,
+def test_write_protected_constraints_to_stdout(
+    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    with pytest.raises(SystemExit, match=expected_name):
-        check_prod_deps.check_freeze_diff(before_line + "\n", after_line + "\n")
-    out = capsys.readouterr().out
-    assert f"{expected_name}:" in out
-    assert "->" in out
+    monkeypatch.setattr(
+        check_prod_deps,
+        "build_protected_constraints",
+        lambda: ["torch==2.9.0+cpu", "transformers==5.20.2"],
+    )
+    check_prod_deps.write_protected_constraints()
+    assert capsys.readouterr().out == "torch==2.9.0+cpu\ntransformers==5.20.2\n"
+
+
+def test_write_protected_constraints_empty(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(check_prod_deps, "build_protected_constraints", lambda: [])
+    out = tmp_path / "empty.txt"
+    check_prod_deps.write_protected_constraints(str(out))
+    assert out.read_text(encoding="utf-8") == ""
+    assert (
+        capsys.readouterr().out.strip()
+        == f"Wrote 0 protected-package constraints to {out}"
+    )
+    check_prod_deps.write_protected_constraints()
+    assert capsys.readouterr().out == ""
 
 
 def test_verify_uv_pip_check_passes_when_clean() -> None:
@@ -590,6 +609,42 @@ def test_verify_uv_pip_check_rejects_unexpected_issues(
             core_req="vllm-torchtpu-core>=0.33.0",
             core_version=core_version,
         )
+
+
+def test_check_prod_deps_cli_accepts_protected_constraints(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(
+        check_prod_deps,
+        "build_protected_constraints",
+        lambda: ["torch==2.9.0+cpu"],
+    )
+    out = tmp_path / "constraints.txt"
+    monkeypatch.setattr(
+        sys, "argv", ["check_prod_deps.py", "protected-constraints", str(out)]
+    )
+    check_prod_deps.main()
+    assert out.read_text(encoding="utf-8") == "torch==2.9.0+cpu\n"
+    assert (
+        capsys.readouterr().out.strip()
+        == f"Wrote 1 protected-package constraints to {out}"
+    )
+
+    monkeypatch.setattr(sys, "argv", ["check_prod_deps.py", "protected-constraints"])
+    check_prod_deps.main()
+    assert capsys.readouterr().out == "torch==2.9.0+cpu\n"
+
+
+@pytest.mark.parametrize("removed_cmd", ["vllm-constraints", "check-freeze"])
+def test_check_prod_deps_cli_rejects_removed_commands(
+    removed_cmd: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["check_prod_deps.py", removed_cmd])
+    with pytest.raises(SystemExit, match="unknown command"):
+        check_prod_deps.main()
 
 
 def test_check_prod_deps_cli_rejects_unknown_command(
