@@ -83,8 +83,7 @@ def check(sha: str, all_statuses: list[dict]) -> tuple[str | None, str | None]:
     if build is None:
         return None, (
             f"no {CONTEXT} build of {sha}. Run a full build first: "
-            f"vllm-omni-torchtpu-ci on this commit with NIGHTLY=1 "
-            f"(or the run-full-ci label on a PR)."
+            f"vllm-omni-torchtpu-ci on the release branch with NIGHTLY=1."
         )
     print(f"{CONTEXT}: {build['state']} ({build['target_url']})")
     if build["state"] != "success":
@@ -110,9 +109,8 @@ def check(sha: str, all_statuses: list[dict]) -> tuple[str | None, str | None]:
     if missing:
         return None, (
             f"{CONTEXT} passed on {sha}, but these nightly steps did not pass "
-            f"in that build: {', '.join(missing)}. Run it again with NIGHTLY=1 "
-            f"(or the run-full-ci label on a PR) so the release is tested by "
-            f"the full suite."
+            f"in that build: {', '.join(missing)}. Start a build of the release "
+            f"branch with NIGHTLY=1 so the release is tested by the full suite."
         )
     return build["target_url"], None
 
