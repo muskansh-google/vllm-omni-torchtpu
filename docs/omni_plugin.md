@@ -15,6 +15,12 @@ vLLM platform plugin, so a `VLLM_PLUGINS` allowlist must name both `torchtpu`
 and `torchtpu_omni` (see [installation.md](installation.md#vllm_plugins-setting)).
 Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 
+## Environment variables
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `VLLM_OMNI_COMPILE` | `"0"` | Selects the opt-in DiT `torch.compile` mode for the `torch_tpu` `"tpu"` backend (`dynamic=False`). `"0"` keeps the DiT eager. `"regional"` compiles each repeated transformer block (and wraps blocks of allow-listed DiTs — FLUX, FLUX.2, Qwen-Image, Wan — as `torch_tpu` SPMD-safe regions so sequence-parallel collectives stay inside the compiled program), and `"full"` compiles the whole DiT (case-insensitive). Requires Omni `enforce_eager=False`. Pipelines that define their own `setup_compile()` stay eager. Diffusion workers scope their compiled executables through `torch.compiler.config.cache_key_tag`. |
+
 ## Roadmap
 
 See [ROADMAP.md](ROADMAP.md).
