@@ -1958,6 +1958,7 @@ def test_set_and_unset_device_control_env_var_single_chip(monkeypatch):
 
 def test_unset_device_control_env_var_restores_parent_visible_chips(monkeypatch):
     monkeypatch.setattr(OmniTpuPlatform, "_saved_spawn_env", None)
+    monkeypatch.setattr(OmniTpuPlatform, "device_count", classmethod(lambda cls: 8))
     monkeypatch.setenv("TPU_VISIBLE_CHIPS", "4,5,6,7")
 
     OmniTpuPlatform.set_device_control_env_var("0")
