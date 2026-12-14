@@ -2360,6 +2360,7 @@ def test_tpu_single_stage_subprocess_chip_pinning(monkeypatch):
     )
 
 
+@pytest.mark.nightly
 @pytest.mark.multichip
 @pytest.mark.spawns_tpu_workers
 @pytest.mark.tpu_test
